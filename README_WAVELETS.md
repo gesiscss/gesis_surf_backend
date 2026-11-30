@@ -45,8 +45,18 @@ change the extension or enable Celery scheduling.
 ```
 API Request → Django Serializer → BaseIndex.save() → Monthly Elasticsearch Index
                                       ↓
-                            Auto-creates index if missing
+                       Creates mapped index before first write
 ```
+
+For the normal monthly write path, the backend checks whether the index exists
+and creates it with the document mapping before saving. Concurrent creation of
+the same index is safe. Explicitly supplied index names retain their existing
+caller-managed behavior.
+
+Startup can add compatible mappings to existing indices, but cannot change
+incompatible field types. Review existing mappings before rollout; incompatible
+fields require a separately planned migration or reindexing. This change does
+not rebuild or delete existing indices.
 
 ---
 
