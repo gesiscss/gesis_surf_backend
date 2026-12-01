@@ -145,6 +145,8 @@ services:
 volumes:
   static-data:
   postgres-data:
+    name: ${POSTGRES_DATA_VOLUME:-${COMPOSE_PROJECT_NAME}_postgres-data}
+    external: ${POSTGRES_DATA_VOLUME_EXTERNAL:-false}
   certbot-web:
   proxy-dhparams:
   certbot-certs:
