@@ -53,10 +53,12 @@ and creates it with the document mapping before saving. Concurrent creation of
 the same index is safe. Explicitly supplied index names retain their existing
 caller-managed behavior.
 
-Startup can add compatible mappings to existing indices, but cannot change
-incompatible field types. Review existing mappings before rollout; incompatible
-fields require a separately planned migration or reindexing. This change does
-not rebuild or delete existing indices.
+The migration receiver remains registered for the lifetime of the process and
+initializes current and next-month indices, including Facebook Reels. It can add
+compatible mappings to existing indices, but cannot change incompatible field
+types. Review existing mappings before rollout; incompatible fields require a
+separately planned migration or reindexing. This change does not rebuild or
+delete existing indices.
 
 ---
 

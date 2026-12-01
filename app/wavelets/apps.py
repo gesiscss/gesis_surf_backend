@@ -48,7 +48,7 @@ class WaveletsConfig(AppConfig):
             hosts=["http://elasticsearch:9200"],
         )
 
-        @receiver(post_migrate)
+        @receiver(post_migrate, weak=False)
         def create_elasticsearch_indices(
             sender: object, **kwargs: object  # pylint: disable=unused-argument
         ) -> None:

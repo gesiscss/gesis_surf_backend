@@ -1,5 +1,6 @@
 """Regression tests for monthly Wavelet index creation."""
 
+import gc
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -9,24 +10,33 @@ from uuid import uuid4
 
 from core.indexes.base_index import BaseIndex
 from core.indexes.facebook_reels_index import FacebookReelsIndex
+from django.dispatch import Signal
 from elasticsearch import BadRequestError
 from elasticsearch_dsl import Document, Index, Keyword, connections
 from wavelets.apps import WaveletsConfig
 
 
 class MonthlyIndexTests(unittest.TestCase):
+    """Exercise monthly index creation and migration registration."""
+
     def test_normal_save_creates_mapping_before_first_write(self):
+        """Create the declared mapping before saving the first document."""
         index = MagicMock()
         index.exists.return_value = False
-        events = MagicMock()
-        events.attach_mock(index, "index")
+        events = []
+        index.create.side_effect = lambda **kwargs: events.append("created")
         with (
             patch.object(
-                FacebookReelsIndex._index, "clone", return_value=index
+                FacebookReelsIndex._index,  # pylint: disable=protected-access
+                "clone",
+                return_value=index,
             ) as clone,
-            patch.object(Document, "save", return_value="saved") as save,
+            patch.object(
+                Document,
+                "save",
+                side_effect=lambda **kwargs: events.append("saved") or "saved",
+            ) as save,
         ):
-            events.attach_mock(save, "save")
             document = FacebookReelsIndex()
             result = document.save(using="test-connection")
 
@@ -34,22 +44,17 @@ class MonthlyIndexTests(unittest.TestCase):
         clone.assert_called_once_with(name=FacebookReelsIndex.get_current_index())
         index.exists.assert_called_once_with(using="test-connection")
         index.create.assert_called_once_with(using="test-connection")
-        self.assertLess(
-            events.mock_calls.index(
-                unittest.mock.call.index.create(using="test-connection")
-            ),
-            events.mock_calls.index(
-                unittest.mock.call.save(
-                    using="test-connection",
-                    index=FacebookReelsIndex.get_current_index(),
-                    validate=True,
-                    skip_empty=True,
-                    return_doc_meta=False,
-                )
-            ),
+        self.assertEqual(events, ["created", "saved"])
+        save.assert_called_once_with(
+            using="test-connection",
+            index=FacebookReelsIndex.get_current_index(),
+            validate=True,
+            skip_empty=True,
+            return_doc_meta=False,
         )
 
     def test_simultaneous_creator_is_accepted_but_other_errors_propagate(self):
+        """Only suppress the expected concurrent index-creation error."""
         index = MagicMock()
         index.exists.return_value = False
         index.create.side_effect = BadRequestError(
@@ -57,7 +62,11 @@ class MonthlyIndexTests(unittest.TestCase):
             meta=MagicMock(),
             body={"error": {"type": "resource_already_exists_exception"}},
         )
-        with patch.object(FacebookReelsIndex._index, "clone", return_value=index):
+        with patch.object(
+            FacebookReelsIndex._index,  # pylint: disable=protected-access
+            "clone",
+            return_value=index,
+        ):
             FacebookReelsIndex.ensure_monthly_index("facebook_reels_index_2026_12")
             index.create.side_effect = BadRequestError(
                 "invalid mapping",
@@ -68,17 +77,32 @@ class MonthlyIndexTests(unittest.TestCase):
                 FacebookReelsIndex.ensure_monthly_index("facebook_reels_index_2026_12")
 
     def test_existing_monthly_index_is_not_recreated(self):
+        """Preserve existing indices and update mappings only when requested."""
         index = MagicMock()
         index.exists.return_value = True
-        with patch.object(FacebookReelsIndex._index, "clone", return_value=index):
+        with patch.object(
+            FacebookReelsIndex._index,  # pylint: disable=protected-access
+            "clone",
+            return_value=index,
+        ):
             FacebookReelsIndex.ensure_monthly_index("facebook_reels_index_2026_12")
             FacebookReelsIndex.ensure_monthly_index(
                 "facebook_reels_index_2026_12", update_mapping=True
             )
+            index.put_mapping.side_effect = BadRequestError(
+                "incompatible mapping",
+                meta=MagicMock(),
+                body={"error": {"type": "illegal_argument_exception"}},
+            )
+            with self.assertRaises(BadRequestError):
+                FacebookReelsIndex.ensure_monthly_index(
+                    "facebook_reels_index_2026_12", update_mapping=True
+                )
         index.create.assert_not_called()
-        index.put_mapping.assert_called_once_with(using=None)
+        self.assertEqual(index.put_mapping.call_count, 2)
 
     def test_explicit_index_remains_caller_managed(self):
+        """Do not initialize indices explicitly supplied by the caller."""
         with (
             patch.object(FacebookReelsIndex, "ensure_monthly_index") as ensure,
             patch.object(Document, "save") as save,
@@ -88,20 +112,15 @@ class MonthlyIndexTests(unittest.TestCase):
         self.assertEqual(save.call_args.kwargs["index"], "caller-index")
 
     def test_migration_setup_registers_facebook_reels(self):
-        registered = []
-
-        def capture_receiver(*args, **kwargs):
-            def decorate(function):
-                registered.append(function)
-                return function
-
-            return decorate
+        """Keep the receiver alive and initialize current and next-month reels."""
+        signal = Signal()
 
         with (
-            patch("wavelets.apps.receiver", side_effect=capture_receiver),
+            patch("wavelets.apps.post_migrate", signal),
             patch("wavelets.apps.connections.create_connection"),
         ):
             WaveletsConfig("wavelets", __import__("wavelets")).ready()
+        gc.collect()
 
         with (
             patch.object(BaseIndex, "create_current_month_index"),
@@ -109,7 +128,8 @@ class MonthlyIndexTests(unittest.TestCase):
             patch.object(BaseIndex, "ensure_monthly_index"),
             patch.object(FacebookReelsIndex, "ensure_monthly_index") as reels_next,
         ):
-            registered[0](sender=None)
+            signal.send(sender=None)
+            signal.send(sender=None)
         reels.assert_called_once_with()
         self.assertTrue(
             reels_next.call_args.args[0].startswith("facebook_reels_index_")
@@ -121,13 +141,20 @@ class MonthlyIndexTests(unittest.TestCase):
     os.environ.get("SURF_TEST_ES_URL"), "isolated Elasticsearch not configured"
 )
 class MonthlyIndexIntegrationTests(unittest.TestCase):
+    """Check creation races against an explicitly configured isolated server."""
+
     def test_concurrent_first_writes_create_the_expected_mapping(self):
+        """Create mapped indices before concurrent writes and startup."""
         index_base = f"surf-test-{uuid4().hex}"
 
         class ProbeIndex(BaseIndex):
+            """Use a unique index name without affecting application indices."""
+
             post_id = Keyword()
 
             class Index(BaseIndex.Index):
+                """Set the test index prefix."""
+
                 name = index_base
 
         alias = f"surf-test-{uuid4().hex}"
