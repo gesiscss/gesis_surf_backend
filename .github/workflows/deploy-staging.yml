@@ -75,6 +75,8 @@ jobs:
       url: ${{ vars.STAGING_URL }}
     env:
       STAGING_CHECKOUT: ${{ vars.STAGING_CHECKOUT }}
+      STAGING_URL: ${{ vars.STAGING_URL }}
+      STAGING_COMPOSE_PROJECT: ${{ vars.STAGING_COMPOSE_PROJECT }}
       TARGET_COMMIT: ${{ github.sha }}
     steps:
       - name: Deploy the approved main commit
@@ -96,4 +98,4 @@ jobs:
             exit 1
           }
           git -C "$STAGING_CHECKOUT" show "$TARGET_COMMIT:scripts/deploy-staging.sh" |
-            bash -s -- "$TARGET_COMMIT" "$STAGING_CHECKOUT"
+            bash -s -- "$TARGET_COMMIT" "$STAGING_CHECKOUT" "$STAGING_URL" "$STAGING_COMPOSE_PROJECT"

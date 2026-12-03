@@ -3,6 +3,8 @@ set -euo pipefail
 
 target="${1:?Missing target commit}"
 checkout="${2:?Missing staging checkout}"
+base_url="${3:?Missing deployment URL}"
+project="${4:?Missing Compose project}"
 
 fail() {
   echo "Deployment stopped: $*" >&2
@@ -12,6 +14,7 @@ fail() {
 trap 'echo "Deployment failed; inspect the server before retrying. No database rollback was attempted." >&2' ERR
 
 [[ "$target" =~ ^[0-9a-f]{40}$ ]] || fail "invalid target commit"
+[[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "invalid Compose project"
 [[ "$checkout" = /* && -d "$checkout/.git" && -f "$checkout/.env" ]] ||
   fail "checkout or existing .env is missing"
 
@@ -26,28 +29,50 @@ flock -n 9 || fail "another deployment is running"
 git merge-base --is-ancestor HEAD "$target" ||
   fail "checkout cannot be fast-forwarded to the target"
 
-for container in db_GESIS elasticsearch_GESIS api_GESIS celery_GESIS_worker_1 flower_GESIS proxy_GESIS; do
-  [[ "$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$container")" = gesis_surf_backend ]] ||
-    fail "$container is not part of the staging Compose project"
+compose=(docker compose --project-name "$project" --project-directory "$checkout" --env-file "$checkout/.env")
+compose_file="$checkout/docker-compose.deploy.yaml"
+
+container_for() {
+  local container
+  container="$("${compose[@]}" -f "$compose_file" ps --all -q "$1")"
+  [[ -n "$container" && "$container" != *$'\n'* ]] ||
+    fail "expected exactly one container for $1"
+  printf '%s\n' "$container"
+}
+
+for service in db elasticsearch app celery_worker_1 flower proxy; do
+  container="$(container_for "$service")"
+  [[ "$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$container")" = "$project" ]] ||
+    fail "$service is not part of the selected Compose project"
 done
 
-db_volume="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' db_GESIS)"
-es_volume="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/usr/share/elasticsearch/data"}}{{.Name}}{{end}}{{end}}' elasticsearch_GESIS)"
+db_volume="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' "$(container_for db)")"
+es_volume="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/usr/share/elasticsearch/data"}}{{.Name}}{{end}}{{end}}' "$(container_for elasticsearch)")"
 [[ -n "$db_volume" && -n "$es_volume" ]] || fail "could not identify live database volumes"
 
 echo "Deploying commit $target"
-for container in api_GESIS celery_GESIS_worker_1 flower_GESIS; do
-  echo "$container previous image: $(docker inspect --format '{{.Image}}' "$container")"
+for service in app celery_worker_1 flower proxy; do
+  echo "$service previous image: $(docker inspect --format '{{.Image}}' "$(container_for "$service")")"
 done
 
-git merge --ff-only "$target"
-compose=(docker compose --project-name gesis_surf_backend --env-file "$checkout/.env" -f "$checkout/docker-compose.deploy.yaml")
+git diff --quiet HEAD "$target" -- docker/certbot logstash ||
+  fail "infrastructure files changed; a separate rollout is required"
 
-"${compose[@]}" config --format json | python3 -c '
+preflight_dir="$(mktemp -d)"
+trap 'rm -f -- "$preflight_dir/current.json" "$preflight_dir/candidate.json"; rmdir -- "$preflight_dir"' EXIT
+"${compose[@]}" -f "$compose_file" config --format json > "$preflight_dir/current.json"
+git show "$target:docker-compose.deploy.yaml" |
+  "${compose[@]}" -f - config --format json > "$preflight_dir/candidate.json"
+
+python3 -c '
 import json, sys
+from urllib.parse import urlsplit
 
-config = json.load(sys.stdin)
-expected_db, expected_es = sys.argv[1:]
+current_path, candidate_path, expected_db, expected_es, base_url = sys.argv[1:]
+with open(current_path, encoding="utf-8") as source:
+    current = json.load(source)
+with open(candidate_path, encoding="utf-8") as source:
+    config = json.load(source)
 volumes = config["volumes"]
 checks = [
     ("db", "/var/lib/postgresql/data", expected_db),
@@ -62,10 +87,31 @@ for service, target, expected in checks:
         raise SystemExit(f"{service}: configured volume does not match the live volume")
 if volumes["postgres-data"].get("external") is not True:
     raise SystemExit("PostgreSQL volume must be configured as external")
-' "$db_volume" "$es_volume"
+url = urlsplit(base_url)
+domain = config["services"]["proxy"].get("environment", {}).get("DOMAIN")
+if (url.scheme != "https" or not domain or url.hostname != domain.lower()
+        or url.username is not None or url.password is not None
+        or url.path not in ("", "/") or url.query or url.fragment):
+    raise SystemExit("deployment URL must be an HTTPS origin matching proxy DOMAIN")
+for port in config["services"]["flower"].get("ports", []):
+    if str(port.get("target")) == "5555" and port.get("published") is not None:
+        if port.get("host_ip") not in ("127.0.0.1", "::1"):
+            raise SystemExit("Flower port must be published on loopback only")
+managed = {"app", "celery_worker_1", "flower", "proxy"}
+for entry in (current, config):
+    entry["services"] = {
+        name: service for name, service in entry["services"].items()
+        if name not in managed
+    }
+if current != config:
+    raise SystemExit("infrastructure configuration changed; a separate rollout is required")
+' "$preflight_dir/current.json" "$preflight_dir/candidate.json" "$db_volume" "$es_volume" "$base_url"
+
+git merge --ff-only "$target"
+compose+=(-f "$compose_file")
 
 echo "Building staging images."
-"${compose[@]}" build app celery_worker_1 flower
+"${compose[@]}" build app celery_worker_1 flower proxy
 
 latest="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
 [[ "$latest" = "$target" ]] || fail "main changed during the build"
@@ -75,43 +121,59 @@ echo "Stopping application services for migrations; staging will be unavailable.
 
 wait_for_socket() {
   local container="$1"
+  local port="$2"
   for _ in {1..120}; do
     if docker exec "$container" python -c \
-      'import socket; socket.create_connection(("127.0.0.1", 9000), timeout=1).close()' \
+      'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=1).close()' "$port" \
       >/dev/null 2>&1; then
       return
     fi
     sleep 3
   done
-  fail "$container did not become ready"
+  fail "$container did not become ready on port $port"
 }
 
-for entry in 'app:api_GESIS' 'celery_worker_1:celery_GESIS_worker_1' 'flower:flower_GESIS'; do
-  service="${entry%%:*}"
-  container="${entry#*:}"
+for service in app celery_worker_1 flower; do
   "${compose[@]}" up -d --no-deps "$service"
-  wait_for_socket "$container"
+  container="$(container_for "$service")"
+  wait_for_socket "$container" 9000
   if [[ "$service" = app ]]; then
-    "${compose[@]}" restart proxy
+    "${compose[@]}" up -d --no-deps --force-recreate proxy
+  elif [[ "$service" = flower ]]; then
+    wait_for_socket "$container" 5555
   fi
 done
 
+worker_container="$(container_for celery_worker_1)"
+worker_node="$(docker exec "$worker_container" python -c \
+  'from celery.utils.nodenames import default_nodename; print(default_nodename(None))')"
+[[ -n "$worker_node" ]] || fail "could not identify the dedicated Celery worker"
 worker_ready=false
 for _ in {1..20}; do
-  if docker exec api_GESIS celery -A app inspect ping --timeout=5 >/dev/null 2>&1; then
+  if docker exec "$worker_container" celery -A app inspect ping \
+      --destination "$worker_node" --timeout=5 --json | python3 -c '
+import json, sys
+
+try:
+    replies = json.load(sys.stdin)
+except ValueError:
+    raise SystemExit("invalid Celery readiness response")
+if not isinstance(replies, dict) or replies.get(sys.argv[1]) != {"ok": "pong"}:
+    raise SystemExit("dedicated Celery worker did not answer")
+' "$worker_node"; then
     worker_ready=true
     break
   fi
   sleep 3
 done
-[[ "$worker_ready" = true ]] || fail "no Celery worker answered the readiness check"
+[[ "$worker_ready" = true ]] || fail "dedicated Celery worker did not answer the readiness check"
 
 for _ in {1..40}; do
   if python3 -c '
-import json, urllib.error, urllib.request
+import json, sys, urllib.error, urllib.request
 
 try:
-    urllib.request.urlopen("https://staging.surfcollect.gesis.org/api/user/me/", timeout=10)
+    urllib.request.urlopen(sys.argv[1].rstrip("/") + "/api/user/me/", timeout=10)
 except urllib.error.HTTPError as error:
     if error.code == 401 and error.headers.get_content_type() == "application/json":
         data = json.load(error)
@@ -120,8 +182,8 @@ except urllib.error.HTTPError as error:
 except urllib.error.URLError:
     pass
 raise SystemExit(1)
-'; then
-    echo "Staging API responded as expected and a Celery worker answered."
+' "$base_url"; then
+    echo "Deployment API responded as expected, Flower is listening, and the dedicated Celery worker answered."
     exit 0
   fi
   sleep 3
