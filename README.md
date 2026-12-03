@@ -106,6 +106,52 @@ For `docker-compose.deploy.yaml`, the database volume defaults to
 in `.env`. Compose will then require that volume to exist. Verify the volume name
 before deployment; changing it does not migrate database data.
 
+### Staging deployment automation
+
+The staging deployment workflow is disabled unless the repository variable
+`STAGING_DEPLOY_ENABLED` is exactly `true`. It runs only for pushes to `main`;
+it does not deploy `dev` or production. The workflow waits for the `Checks`,
+`CI - Staging (Main)`, and `pre-commit` push workflows to pass for the exact
+commit, then requests approval through the `staging` GitHub environment.
+GitHub records the deployment and its result in that environment.
+
+Before enabling it, an organization administrator and server administrator
+must:
+
+1. Configure the `staging` GitHub environment with required reviewers and a
+   deployment branch policy limited to `main`. Configure repository variables
+   `STAGING_URL` and `STAGING_CHECKOUT` with the staging HTTPS URL and the
+   absolute path to the existing server checkout.
+2. Configure an organization runner group named `staging-deploy`, limited to
+   this repository and the trusted `main` deployment workflow, and install a
+   Linux runner in that group on the staging server. Confirm these restrictions
+   are supported and effective in the organization's GitHub plan. GitHub warns
+   against using self-hosted runners with public repositories; never expose
+   this privileged runner to pull-request workflows. Docker access is privileged.
+3. Confirm the runner account can access the existing checkout, its `.env`,
+   Docker, and the official Git remote. Confirm it can connect to GitHub over
+   HTTPS without an interactive VPN login.
+4. Rehearse the procedure against an isolated stack, then verify the staging
+   project and its live PostgreSQL and Elasticsearch volumes. Do not enable the
+   variable or install the runner until the security and rollout setup is approved.
+
+For each deployment, the reviewer must verify a restorable backup, review pending
+migrations and Elasticsearch mapping compatibility, and approve the interruption.
+The workflow does not create or validate backups. The deployment script refuses
+a dirty checkout, a stale commit, or database volume mismatches; it builds images
+and then stops the application services before starting them sequentially.
+The existing startup script runs Django migrations in each application container.
+It checks the API response and that a Celery worker answers, but these checks do not
+prove complete data collection or snapshot processing.
+
+Deployments may interrupt collection. If any step fails, the workflow reports
+failure and does not automatically roll back the database or Elasticsearch.
+The checkout is advanced before the candidate volume configuration is checked;
+if that check fails, the old services remain running with the checkout at the
+new commit.
+Inspect the server and use the previously recorded image IDs and the reviewed
+recovery plan. Never remove volumes as part of deployment or recovery.
+
 ### Local Development
 
 1. **Clone the repository**
