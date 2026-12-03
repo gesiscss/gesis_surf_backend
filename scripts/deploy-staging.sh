@@ -93,6 +93,18 @@ if (url.scheme != "https" or not domain or url.hostname != domain.lower()
         or url.username is not None or url.password is not None
         or url.path not in ("", "/") or url.query or url.fragment):
     raise SystemExit("deployment URL must be an HTTPS origin matching proxy DOMAIN")
+https_ports = {
+    int(port["published"])
+    for port in config["services"]["proxy"].get("ports", [])
+    if str(port.get("target")) == "443" and port.get("published") is not None
+    and port.get("protocol", "tcp") == "tcp"
+}
+try:
+    probe_port = 443 if url.port is None else url.port
+except ValueError:
+    raise SystemExit("deployment URL has an invalid HTTPS port") from None
+if len(https_ports) != 1 or probe_port not in https_ports:
+    raise SystemExit("deployment URL port must match the proxy HTTPS published port")
 for port in config["services"]["flower"].get("ports", []):
     if str(port.get("target")) == "5555" and port.get("published") is not None:
         if port.get("host_ip") not in ("127.0.0.1", "::1"):
@@ -115,6 +127,13 @@ echo "Building staging images."
 
 latest="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
 [[ "$latest" = "$target" ]] || fail "main changed during the build"
+
+echo "Draining Celery workers before stopping application services."
+for service in app celery_worker_1 flower; do
+  container="$(container_for "$service")"
+  docker exec -i "$container" python - < "$checkout/scripts/drain_celery.py" ||
+    fail "$service worker drain failed; containers were not stopped"
+done
 
 echo "Stopping application services for migrations; staging will be unavailable."
 "${compose[@]}" stop app celery_worker_1 flower

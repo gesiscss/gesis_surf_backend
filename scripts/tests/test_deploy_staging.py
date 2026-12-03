@@ -1,10 +1,14 @@
 """Exercise the staging deploy script without network or Docker access."""
 
 import os
+import signal
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
+
+from scripts.drain_celery import drain_worker
 
 SCRIPT = Path(__file__).resolve().parents[1] / "deploy-staging.sh"
 SHA = "a" * 40
@@ -21,6 +25,8 @@ class DeploymentTests(unittest.TestCase):
         self.checkout.mkdir()
         (self.checkout / ".git").mkdir()
         (self.checkout / ".env").touch()
+        (self.checkout / "scripts").mkdir()
+        (self.checkout / "scripts" / "drain_celery.py").touch()
         self.bin = root / "bin"
         self.bin.mkdir()
         self.log = root / "calls"
@@ -55,6 +61,9 @@ if [ "$1" = inspect ]; then
   esac
 elif [ "$1" = exec ]; then
   case "$*" in
+    "exec -i "*)
+      cat >/dev/null
+      [ "${BAD_DRAIN:-0}" = 0 ] ;;
     *socket.create_connection*)
       for port; do :; done
       if [ "$port" = 5555 ]; then
@@ -90,7 +99,8 @@ config = {
                            "type": "volume", "source": "postgres-data"}]},
         "elasticsearch": {"volumes": [{"target": "/usr/share/elasticsearch/data",
                                       "type": "volume", "source": "elasticsearch_data"}]},
-        "proxy": {"environment": {"DOMAIN": "rehearsal.example"}},
+        "proxy": {"environment": {"DOMAIN": "rehearsal.example"},
+                  "ports": [{"target": 443, "published": "443"}]},
         "flower": {"ports": [{"target": 5555, "published": "5555",
                              "host_ip": "127.0.0.1"}]},
     },
@@ -167,6 +177,11 @@ esac
         result, calls = self.run_deploy()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(" build app celery_worker_1 flower proxy", calls)
+        for service in ("app", "celery_worker_1", "flower"):
+            self.assertLess(
+                calls.index(f"exec -i rehearsal_stack_{service} python -"),
+                calls.index(" stop app "),
+            )
         self.assertLess(calls.index(" stop app "), calls.index(" up -d --no-deps app"))
         self.assertLess(
             calls.index(" up -d --no-deps app"),
@@ -186,6 +201,26 @@ esac
         self.assertNotIn("_GESIS", calls)
         self.assertIn("rehearsal_stack_flower python", calls)
         self.assertNotIn(" down", calls)
+
+    def test_worker_drain_failure_stops_before_container_shutdown(self):
+        """Do not interrupt tasks or start migrations after a failed drain."""
+        result, calls = self.run_deploy(BAD_DRAIN="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("worker drain failed; containers were not stopped", result.stderr)
+        self.assertNotIn(" stop ", calls)
+        self.assertNotIn(" up ", calls)
+
+    def test_unexpected_https_port_stops_before_merge(self):
+        """Do not let an API on another port satisfy readiness."""
+        for port in ("8443", "0", "invalid", "65536"):
+            with self.subTest(port=port):
+                result, calls = self.run_deploy(
+                    base_url=f"https://rehearsal.example:{port}"
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("port", result.stderr)
+                self.assertNotIn("git merge ", calls)
+                self.assertNotIn(" stop ", calls)
 
     def test_dirty_checkout_stops_before_docker_or_merge(self):
         """Leave the checkout and services untouched when the tree is dirty."""
@@ -282,6 +317,68 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("did not return the expected", result.stderr)
         self.assertIn(" up -d --no-deps --force-recreate proxy", calls)
+
+
+class WorkerDrainTests(unittest.TestCase):
+    """Verify targeted warm shutdown and fail-closed draining."""
+
+    def setUp(self):
+        self.app = Mock()
+        self.app.control.inspect.return_value.stats.return_value = {
+            "celery@local": {"pid": 42}
+        }
+
+    def test_drain_waits_for_worker_exit(self):
+        """Send TERM once and wait rather than killing a busy worker."""
+        with (
+            patch(
+                "scripts.drain_celery.process_identity",
+                side_effect=[("S", "123"), ("S", "123"), ("Z", "123")],
+            ),
+            patch(
+                "scripts.drain_celery.Path.read_bytes", return_value=b"celery\0worker"
+            ),
+            patch("scripts.drain_celery.os.kill") as kill,
+            patch("scripts.drain_celery.time.sleep") as sleep,
+        ):
+            drain_worker(self.app, "celery@local")
+        self.app.control.inspect.assert_called_once_with(
+            destination=["celery@local"], timeout=5
+        )
+        kill.assert_called_once_with(42, signal.SIGTERM)
+        sleep.assert_called_once_with(1)
+
+    def test_timeout_does_not_force_kill_worker(self):
+        """Abort a rollout when draining exceeds its timeout."""
+        with (
+            patch("scripts.drain_celery.process_identity", return_value=("S", "123")),
+            patch(
+                "scripts.drain_celery.Path.read_bytes", return_value=b"celery\0worker"
+            ),
+            patch("scripts.drain_celery.os.kill") as kill,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "worker was not force-killed"):
+                drain_worker(self.app, "celery@local", timeout=0)
+        kill.assert_called_once_with(42, signal.SIGTERM)
+
+    def test_missing_worker_does_not_signal_other_process(self):
+        """Require a PID from the expected worker before signalling."""
+        self.app.control.inspect.return_value.stats.return_value = None
+        with patch("scripts.drain_celery.os.kill") as kill:
+            with self.assertRaisesRegex(RuntimeError, "identify.*PID"):
+                drain_worker(self.app, "celery@local")
+        kill.assert_not_called()
+
+    def test_unexpected_process_does_not_receive_signal(self):
+        """Refuse a non-worker process even if its PID appears in a reply."""
+        with (
+            patch("scripts.drain_celery.process_identity", return_value=("S", "123")),
+            patch("scripts.drain_celery.Path.read_bytes", return_value=b"uwsgi"),
+            patch("scripts.drain_celery.os.kill") as kill,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "does not identify"):
+                drain_worker(self.app, "celery@local")
+        kill.assert_not_called()
 
 
 if __name__ == "__main__":
