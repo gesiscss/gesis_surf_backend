@@ -1,58 +1,115 @@
-"""Warm-shutdown the local Celery worker without killing active tasks."""
+"""Reversibly pause a local worker and wait for outstanding work to finish."""
 
+import json
 import os
-import signal
 import time
 from pathlib import Path
 
-
-def process_identity(pid):
-    """Return process state and start time, or None after it exits."""
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    fields = stat.rsplit(") ", 1)[1].split()
-    return fields[0], fields[19]
+STATE_PATH = Path("/vol/.surf-worker-consumers.json")
 
 
-def drain_worker(app, node, timeout=600):
-    """Signal the worker master and wait, refusing to force termination."""
-    replies = app.control.inspect(destination=[node], timeout=5).stats()
-    worker = replies.get(node) if isinstance(replies, dict) else None
-    pid = worker.get("pid") if isinstance(worker, dict) else None
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
-        raise RuntimeError("Could not identify the local Celery worker PID")
+def inspect_worker(app, node, method):
+    """Require the selected worker to reply to an inspection."""
+    replies = getattr(app.control.inspect(destination=[node], timeout=5), method)()
+    value = replies.get(node) if isinstance(replies, dict) else None
+    if not isinstance(value, list):
+        raise RuntimeError(f"Missing or invalid {method} reply from the local worker")
+    return value
 
-    identity = process_identity(pid)
-    if identity is None or identity[0] == "Z":
-        raise RuntimeError("Local Celery worker exited before shutdown")
-    command = Path(f"/proc/{pid}/cmdline").read_bytes()
-    if b"celery" not in command or (
-        b"worker" not in command and b":MainProcess" not in command
+
+def change_consumer(app, node, method, queue):
+    """Require acknowledgement of a targeted consumer change."""
+    replies = getattr(app.control, method)(
+        queue, destination=[node], reply=True, timeout=5
+    )
+    if not isinstance(replies, list):
+        raise RuntimeError(f"Missing {method} acknowledgement")
+    for reply in replies:
+        result = reply.get(node) if isinstance(reply, dict) else None
+        if isinstance(result, dict) and "ok" in result and "error" not in result:
+            return
+    raise RuntimeError(f"Missing or failed {method} acknowledgement")
+
+
+def saved_queues(node, state_path):
+    """Load the original consumers, including after an interrupted attempt."""
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    queues = state.get("queues")
+    if (
+        state.get("node") != node
+        or not isinstance(queues, list)
+        or any(not isinstance(queue, str) or not queue for queue in queues)
     ):
-        raise RuntimeError("Reported PID does not identify a Celery worker")
+        raise RuntimeError("Invalid local worker consumption state")
+    return queues
 
-    print("Waiting for the local Celery worker to finish active tasks.", flush=True)
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        print("Local Celery worker already exited.", flush=True)
-        return
+
+def pause_worker(app, node, state_path=STATE_PATH):
+    """Persist recovery state before stopping delivery of new tasks."""
+    if state_path.exists():
+        queues = saved_queues(node, state_path)
+    else:
+        consumers = inspect_worker(app, node, "active_queues")
+        queues = [
+            queue.get("name") if isinstance(queue, dict) else None
+            for queue in consumers
+        ]
+        if any(not isinstance(queue, str) or not queue for queue in queues):
+            raise RuntimeError("Invalid local worker queue list")
+        descriptor = os.open(state_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as destination:
+            json.dump({"node": node, "queues": queues}, destination)
+    for queue in queues:
+        change_consumer(app, node, "cancel_consumer", queue)
+    if inspect_worker(app, node, "active_queues"):
+        raise RuntimeError("Local worker still has active consumers")
+    print("Local worker consumption paused.", flush=True)
+
+
+def drain_worker(app, node, timeout=600, state_path=STATE_PATH):
+    """Wait for active, reserved and scheduled tasks without stopping the worker."""
+    saved_queues(node, state_path)
     deadline = time.monotonic() + timeout
     while True:
-        current = process_identity(pid)
-        if current is None or current[0] == "Z" or current[1] != identity[1]:
-            print("Local Celery worker exited.", flush=True)
+        if inspect_worker(app, node, "active_queues"):
+            raise RuntimeError("Local worker consumption is not paused")
+        # Inspect in task-transition order so work moving into the pool is counted.
+        work = [
+            inspect_worker(app, node, method)
+            for method in ("scheduled", "reserved", "active")
+        ]
+        if not any(work):
+            print("Local worker has no outstanding tasks.", flush=True)
             return
         if time.monotonic() >= deadline:
-            raise RuntimeError("Worker drain timed out; worker was not force-killed")
+            raise RuntimeError("Worker drain timed out; worker remains running")
         time.sleep(1)
 
 
+def resume_worker(app, node, state_path=STATE_PATH):
+    """Restore consumers after an aborted deployment without restarting processes."""
+    if not state_path.exists():
+        print("No saved worker consumers to restore.", flush=True)
+        return
+    queues = saved_queues(node, state_path)
+    for queue in queues:
+        change_consumer(app, node, "add_consumer", queue)
+    consumers = inspect_worker(app, node, "active_queues")
+    active = {queue.get("name") for queue in consumers if isinstance(queue, dict)}
+    if not set(queues).issubset(active):
+        raise RuntimeError("Local worker consumers were not restored")
+    state_path.unlink()
+    print("Local worker consumption restored.", flush=True)
+
+
 if __name__ == "__main__":
+    import sys
+
     from celery.utils.nodenames import default_nodename
 
     from app.celery import app as celery_app
 
-    drain_worker(celery_app, default_nodename(None))
+    actions = {"pause": pause_worker, "wait": drain_worker, "resume": resume_worker}
+    if len(sys.argv) != 2 or sys.argv[1] not in actions:
+        raise SystemExit("Expected pause, wait or resume")
+    actions[sys.argv[1]](celery_app, default_nodename(None))

@@ -22,7 +22,7 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const workflows = ['checks.yml', 'ci-main.yml', 'pre-commit.yml'];
+            const workflows = ['checks.yml', 'ci-main.yml', 'pre-commit.yml', 'deployment-tests.yml'];
             const { owner, repo } = context.repo;
             const sha = context.sha;
             const deadline = Date.now() + 25 * 60 * 1000;

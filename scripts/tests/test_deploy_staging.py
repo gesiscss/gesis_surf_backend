@@ -1,20 +1,20 @@
 """Exercise the staging deploy script without network or Docker access."""
 
+import json
 import os
-import signal
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from scripts.drain_celery import drain_worker
+from scripts.drain_celery import drain_worker, pause_worker, resume_worker
 
 SCRIPT = Path(__file__).resolve().parents[1] / "deploy-staging.sh"
 SHA = "a" * 40
 
 
-class DeploymentTests(unittest.TestCase):
+class DeploymentTests(unittest.TestCase):  # pylint: disable=too-many-public-methods
     """Run the deployment script with isolated fake system commands."""
 
     def setUp(self):
@@ -42,7 +42,12 @@ case "$1" in
   merge-base|merge) exit 0 ;;
   diff) [ "${BAD_INFRA_FILES:-0}" = 0 ] ;;
   show) echo candidate ;;
-  ls-remote) printf '%s\trefs/heads/main\n' "${LATEST:-$TARGET}" ;;
+  ls-remote)
+    if [ "${STALE_AFTER_DRAIN:-0}" = 1 ] && grep -q 'python - wait' "$CALLS"; then
+      printf '%040d\trefs/heads/main\n' 0
+    else
+      printf '%s\trefs/heads/main\n' "${LATEST:-$TARGET}"
+    fi ;;
   *) exit 1 ;;
 esac
 """,
@@ -63,7 +68,17 @@ elif [ "$1" = exec ]; then
   case "$*" in
     "exec -i "*)
       cat >/dev/null
-      [ "${BAD_DRAIN:-0}" = 0 ] ;;
+      case "$*" in
+        *"python - wait")
+          if [ "${SIGNAL_DURING_DRAIN:-0}" = 1 ]; then
+            kill -TERM "$PPID"
+          fi
+          [ "${BAD_DRAIN:-0}" = 0 ] ;;
+        *"rehearsal_stack_flower python - pause")
+          [ "${BAD_PAUSE:-0}" = 0 ] ;;
+        *"python - resume") [ "${BAD_RESUME:-0}" = 0 ] ;;
+        *) exit 0 ;;
+      esac ;;
     *socket.create_connection*)
       for port; do :; done
       if [ "$port" = 5555 ]; then
@@ -179,21 +194,29 @@ esac
         self.assertIn(" build app celery_worker_1 flower proxy", calls)
         for service in ("app", "celery_worker_1", "flower"):
             self.assertLess(
-                calls.index(f"exec -i rehearsal_stack_{service} python -"),
+                calls.index(f"exec -i rehearsal_stack_{service} python - wait"),
                 calls.index(" stop app "),
             )
-        self.assertLess(calls.index(" stop app "), calls.index(" up -d --no-deps app"))
         self.assertLess(
-            calls.index(" up -d --no-deps app"),
-            calls.index(" up -d --no-deps celery_worker_1"),
+            calls.index("rehearsal_stack_flower python - pause"),
+            calls.index("rehearsal_stack_app python - wait"),
+        )
+        self.assertLess(calls.rindex("git ls-remote"), calls.index(" stop app "))
+        self.assertLess(
+            calls.index(" stop app "),
+            calls.index(" up -d --no-deps --force-recreate app"),
+        )
+        self.assertLess(
+            calls.index(" up -d --no-deps --force-recreate app"),
+            calls.index(" up -d --no-deps --force-recreate celery_worker_1"),
         )
         self.assertLess(
             calls.index(" up -d --no-deps --force-recreate proxy"),
-            calls.index(" up -d --no-deps celery_worker_1"),
+            calls.index(" up -d --no-deps --force-recreate celery_worker_1"),
         )
         self.assertLess(
-            calls.index(" up -d --no-deps celery_worker_1"),
-            calls.index(" up -d --no-deps flower"),
+            calls.index(" up -d --no-deps --force-recreate celery_worker_1"),
+            calls.index(" up -d --no-deps --force-recreate flower"),
         )
         self.assertIn("inspect ping", calls)
         self.assertIn("http-probe https://rehearsal.example", calls)
@@ -201,6 +224,7 @@ esac
         self.assertNotIn("_GESIS", calls)
         self.assertIn("rehearsal_stack_flower python", calls)
         self.assertNotIn(" down", calls)
+        self.assertNotIn("python - resume", calls)
 
     def test_worker_drain_failure_stops_before_container_shutdown(self):
         """Do not interrupt tasks or start migrations after a failed drain."""
@@ -209,6 +233,44 @@ esac
         self.assertIn("worker drain failed; containers were not stopped", result.stderr)
         self.assertNotIn(" stop ", calls)
         self.assertNotIn(" up ", calls)
+        for service in ("app", "celery_worker_1", "flower"):
+            self.assertIn(f"rehearsal_stack_{service} python - resume", calls)
+
+    def test_partial_pause_failure_restores_all_attempted_workers(self):
+        """Recover earlier consumers and a possibly partially paused worker."""
+        result, calls = self.run_deploy(BAD_PAUSE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("worker pause failed", result.stderr)
+        self.assertNotIn(" stop ", calls)
+        for service in ("app", "celery_worker_1", "flower"):
+            self.assertIn(f"rehearsal_stack_{service} python - resume", calls)
+
+    def test_main_change_during_drain_resumes_without_shutdown(self):
+        """Recheck the target after waiting and undo the consumption pause."""
+        result, calls = self.run_deploy(STALE_AFTER_DRAIN="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("main changed while workers drained", result.stderr)
+        self.assertNotIn(" stop ", calls)
+        for service in ("app", "celery_worker_1", "flower"):
+            self.assertIn(f"rehearsal_stack_{service} python - resume", calls)
+
+    def test_recovery_failure_is_reported_for_every_worker(self):
+        """Do not hide failed recovery or skip other workers after one error."""
+        result, calls = self.run_deploy(BAD_DRAIN="1", BAD_RESUME="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr.count("manual recovery is required"), 3)
+        self.assertNotIn(" stop ", calls)
+        for service in ("app", "celery_worker_1", "flower"):
+            self.assertIn(f"rehearsal_stack_{service} python - resume", calls)
+
+    def test_termination_during_drain_resumes_workers(self):
+        """Recover paused consumers when the deployment shell receives TERM."""
+        result, calls = self.run_deploy(SIGNAL_DURING_DRAIN="1")
+        self.assertEqual(result.returncode, 143, result.stderr)
+        self.assertNotIn(" stop ", calls)
+        self.assertNotIn(" up ", calls)
+        for service in ("app", "celery_worker_1", "flower"):
+            self.assertIn(f"rehearsal_stack_{service} python - resume", calls)
 
     def test_unexpected_https_port_stops_before_merge(self):
         """Do not let an API on another port satisfy readiness."""
@@ -286,7 +348,7 @@ esac
         self.assertIn(
             "rehearsal_stack_app did not become ready on port 9000", result.stderr
         )
-        self.assertNotIn(" up -d --no-deps celery_worker_1", calls)
+        self.assertNotIn(" up -d --no-deps --force-recreate celery_worker_1", calls)
         self.assertNotIn(" up -d --no-deps --force-recreate proxy", calls)
 
     def test_flower_listener_failure_is_not_reported_as_success(self):
@@ -320,65 +382,100 @@ esac
 
 
 class WorkerDrainTests(unittest.TestCase):
-    """Verify targeted warm shutdown and fail-closed draining."""
+    """Verify reversible consumer control and fail-closed draining."""
 
     def setUp(self):
         self.app = Mock()
-        self.app.control.inspect.return_value.stats.return_value = {
-            "celery@local": {"pid": 42}
-        }
-
-    def test_drain_waits_for_worker_exit(self):
-        """Send TERM once and wait rather than killing a busy worker."""
-        with (
-            patch(
-                "scripts.drain_celery.process_identity",
-                side_effect=[("S", "123"), ("S", "123"), ("Z", "123")],
-            ),
-            patch(
-                "scripts.drain_celery.Path.read_bytes", return_value=b"celery\0worker"
-            ),
-            patch("scripts.drain_celery.os.kill") as kill,
-            patch("scripts.drain_celery.time.sleep") as sleep,
-        ):
-            drain_worker(self.app, "celery@local")
-        self.app.control.inspect.assert_called_once_with(
-            destination=["celery@local"], timeout=5
+        temporary = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.addCleanup(temporary.cleanup)
+        self.state = Path(temporary.name) / "consumers.json"
+        self.state.write_text(
+            json.dumps({"node": "celery@local", "queues": ["celery"]}),
+            encoding="utf-8",
         )
-        kill.assert_called_once_with(42, signal.SIGTERM)
+        self.inspector = self.app.control.inspect.return_value
+        for method in ("active_queues", "active", "reserved", "scheduled"):
+            getattr(self.inspector, method).return_value = {"celery@local": []}
+        self.app.control.add_consumer.return_value = [{"celery@local": {"ok": "added"}}]
+        self.app.control.cancel_consumer.return_value = [
+            {"celery@local": {"ok": "cancelled"}}
+        ]
+
+    def test_drain_waits_for_all_outstanding_work(self):
+        """Wait for reserved and scheduled tasks as well as running ones."""
+        self.inspector.reserved.side_effect = [
+            {"celery@local": [{"id": "reserved"}]},
+            {"celery@local": []},
+        ]
+        self.inspector.scheduled.side_effect = [
+            {"celery@local": [{"id": "scheduled"}]},
+            {"celery@local": []},
+        ]
+        with patch("scripts.drain_celery.time.sleep") as sleep:
+            drain_worker(self.app, "celery@local", state_path=self.state)
         sleep.assert_called_once_with(1)
+        self.app.control.shutdown.assert_not_called()
 
-    def test_timeout_does_not_force_kill_worker(self):
-        """Abort a rollout when draining exceeds its timeout."""
-        with (
-            patch("scripts.drain_celery.process_identity", return_value=("S", "123")),
-            patch(
-                "scripts.drain_celery.Path.read_bytes", return_value=b"celery\0worker"
-            ),
-            patch("scripts.drain_celery.os.kill") as kill,
-        ):
-            with self.assertRaisesRegex(RuntimeError, "worker was not force-killed"):
-                drain_worker(self.app, "celery@local", timeout=0)
-        kill.assert_called_once_with(42, signal.SIGTERM)
+    def test_timeout_preserves_state_for_recovery(self):
+        """An unfinished task must not be killed or lose recovery information."""
+        self.inspector.active.return_value = {"celery@local": [{"id": "busy"}]}
+        with self.assertRaisesRegex(RuntimeError, "worker remains running"):
+            drain_worker(self.app, "celery@local", timeout=0, state_path=self.state)
+        self.assertTrue(self.state.exists())
+        self.app.control.shutdown.assert_not_called()
 
-    def test_missing_worker_does_not_signal_other_process(self):
-        """Require a PID from the expected worker before signalling."""
-        self.app.control.inspect.return_value.stats.return_value = None
-        with patch("scripts.drain_celery.os.kill") as kill:
-            with self.assertRaisesRegex(RuntimeError, "identify.*PID"):
-                drain_worker(self.app, "celery@local")
-        kill.assert_not_called()
+    def test_work_moving_from_reserved_to_active_is_not_missed(self):
+        """Do not declare idle between a reservation and pool acceptance."""
 
-    def test_unexpected_process_does_not_receive_signal(self):
-        """Refuse a non-worker process even if its PID appears in a reply."""
-        with (
-            patch("scripts.drain_celery.process_identity", return_value=("S", "123")),
-            patch("scripts.drain_celery.Path.read_bytes", return_value=b"uwsgi"),
-            patch("scripts.drain_celery.os.kill") as kill,
-        ):
-            with self.assertRaisesRegex(RuntimeError, "does not identify"):
-                drain_worker(self.app, "celery@local")
-        kill.assert_not_called()
+        def accept_task():
+            self.inspector.active.return_value = {"celery@local": [{"id": "busy"}]}
+            return {"celery@local": []}
+
+        self.inspector.reserved.side_effect = accept_task
+        with self.assertRaisesRegex(RuntimeError, "worker remains running"):
+            drain_worker(self.app, "celery@local", timeout=0, state_path=self.state)
+
+    def test_missing_inspection_does_not_count_as_idle(self):
+        """Broker failure must not be mistaken for an idle worker."""
+        self.inspector.reserved.return_value = None
+        with self.assertRaisesRegex(RuntimeError, "Missing or invalid reserved"):
+            drain_worker(self.app, "celery@local", state_path=self.state)
+
+    def test_partial_pause_can_be_resumed(self):
+        """Save the original queue list before sending cancellation commands."""
+        self.state.unlink()
+        self.inspector.active_queues.side_effect = [
+            {"celery@local": [{"name": "celery"}, {"name": "snapshots"}]},
+            {"celery@local": [{"name": "celery"}, {"name": "snapshots"}]},
+        ]
+        self.app.control.cancel_consumer.side_effect = [
+            [{"celery@local": {"ok": "cancelled"}}],
+            None,
+        ]
+        with self.assertRaisesRegex(RuntimeError, "cancel_consumer"):
+            pause_worker(self.app, "celery@local", state_path=self.state)
+        resume_worker(self.app, "celery@local", state_path=self.state)
+        self.assertEqual(self.app.control.add_consumer.call_count, 2)
+        self.assertFalse(self.state.exists())
+
+    def test_resume_failure_keeps_original_queue_snapshot(self):
+        """Allow another recovery attempt when a reply is lost."""
+        self.app.control.add_consumer.return_value = None
+        with self.assertRaisesRegex(RuntimeError, "add_consumer"):
+            resume_worker(self.app, "celery@local", state_path=self.state)
+        self.assertTrue(self.state.exists())
+
+    def test_retry_uses_original_queues_after_consumption_was_paused(self):
+        """Do not overwrite a saved queue list with an empty active list."""
+        pause_worker(self.app, "celery@local", state_path=self.state)
+        self.app.control.cancel_consumer.assert_called_once_with(
+            "celery", destination=["celery@local"], reply=True, timeout=5
+        )
+        self.inspector.active_queues.return_value = {
+            "celery@local": [{"name": "celery"}]
+        }
+        resume_worker(self.app, "celery@local", state_path=self.state)
+        self.assertFalse(self.state.exists())
 
 
 if __name__ == "__main__":

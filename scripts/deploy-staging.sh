@@ -59,7 +59,26 @@ git diff --quiet HEAD "$target" -- docker/certbot logstash ||
   fail "infrastructure files changed; a separate rollout is required"
 
 preflight_dir="$(mktemp -d)"
-trap 'rm -f -- "$preflight_dir/current.json" "$preflight_dir/candidate.json"; rmdir -- "$preflight_dir"' EXIT
+paused_containers=()
+shutdown_started=false
+cleanup() {
+  local status=$?
+  trap - EXIT INT TERM
+  if [[ "$shutdown_started" = false ]]; then
+    for container in "${paused_containers[@]}"; do
+      if ! docker exec -i "$container" python - resume < "$checkout/scripts/drain_celery.py"; then
+        echo "Could not restore $container worker consumption; manual recovery is required." >&2
+        status=1
+      fi
+    done
+  fi
+  rm -f -- "$preflight_dir/current.json" "$preflight_dir/candidate.json" || status=1
+  rmdir -- "$preflight_dir" || status=1
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 "${compose[@]}" -f "$compose_file" config --format json > "$preflight_dir/current.json"
 git show "$target:docker-compose.deploy.yaml" |
   "${compose[@]}" -f - config --format json > "$preflight_dir/candidate.json"
@@ -128,14 +147,22 @@ echo "Building staging images."
 latest="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
 [[ "$latest" = "$target" ]] || fail "main changed during the build"
 
-echo "Draining Celery workers before stopping application services."
+echo "Pausing worker consumption before draining outstanding work."
 for service in app celery_worker_1 flower; do
   container="$(container_for "$service")"
-  docker exec -i "$container" python - < "$checkout/scripts/drain_celery.py" ||
-    fail "$service worker drain failed; containers were not stopped"
+  paused_containers+=("$container")
+  docker exec -i "$container" python - pause < "$checkout/scripts/drain_celery.py" ||
+    fail "$service worker pause failed; containers were not stopped"
+done
+for container in "${paused_containers[@]}"; do
+  docker exec -i "$container" python - wait < "$checkout/scripts/drain_celery.py" ||
+    fail "$container worker drain failed; containers were not stopped"
 done
 
+latest="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+[[ "$latest" = "$target" ]] || fail "main changed while workers drained"
 echo "Stopping application services for migrations; staging will be unavailable."
+shutdown_started=true
 "${compose[@]}" stop app celery_worker_1 flower
 
 wait_for_socket() {
@@ -153,7 +180,7 @@ wait_for_socket() {
 }
 
 for service in app celery_worker_1 flower; do
-  "${compose[@]}" up -d --no-deps "$service"
+  "${compose[@]}" up -d --no-deps --force-recreate "$service"
   container="$(container_for "$service")"
   wait_for_socket "$container" 9000
   if [[ "$service" = app ]]; then
