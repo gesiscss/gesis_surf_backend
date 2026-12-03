@@ -93,7 +93,7 @@ services:
       - DJANGO_SECRET_KEY=${DJANGO_SECRET_KEY}
       - DJANGO_ALLOWED_HOSTS=${DOMAIN}
     ports:
-      - 5555:5555
+      - "127.0.0.1:5555:5555"
     depends_on:
       - db
       - redis
