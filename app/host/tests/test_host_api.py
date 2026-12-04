@@ -2,9 +2,12 @@
 Test cases for the host app.
 """
 
-from unittest.mock import patch
+from contextvars import Context
+from unittest.mock import Mock, patch
 
 from core.models import Host
+from core.signals import suppress_host_version_notifications
+from core.task_results import register_reference_task
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from django.urls import reverse
@@ -151,6 +154,10 @@ class PrivateHostApiTests(TestCase):
                 """Report availability until the result is consumed."""
                 return not self.fetched
 
+            def successful(self):
+                """The completed reference-data task succeeded."""
+                return True
+
             @property
             def result(self):
                 """Expose the task payload."""
@@ -163,7 +170,12 @@ class PrivateHostApiTests(TestCase):
         fake = SingleUseTaskResult([{"hostname": "sync.example"}])
         result_url = reverse("host:host-task-result", args=["fake-task-id"])
 
-        with patch("host.views.AsyncResult", return_value=fake):
+        with patch("host.views.get_hosts_async") as dispatch:
+            dispatch.delay.return_value.id = "fake-task-id"
+            triggered = self.client.get(reverse("host:host-async-hosts"))
+            self.assertEqual(triggered.status_code, status.HTTP_200_OK)
+
+        with patch("core.task_results.AsyncResult", return_value=fake):
             first = self.client.get(result_url)
             self.assertEqual(first.status_code, status.HTTP_200_OK)
             self.assertIn("sync.example", first.content.decode())
@@ -179,6 +191,39 @@ class PrivateHostApiTests(TestCase):
         res = self.client.get(reverse("host:host-task-result", args=["nonexistent"]))
         self.assertEqual(res.status_code, status.HTTP_202_ACCEPTED)
         self.assertIn("Processing", res.content.decode())
+
+    def test_failed_task_returns_terminal_error_without_forgetting(self):
+        """Keep failed task state so repeated polls never become Processing."""
+        task = Mock(id="failed-host-task", state="FAILURE")
+        task.ready.return_value = True
+        task.successful.return_value = False
+        task.result = ValueError("private failure detail")
+        register_reference_task(task.id, self.create_user.pk, "hosts")
+        url = reverse("host:host-task-result", args=[task.id])
+        with (
+            patch("core.task_results.AsyncResult", return_value=task),
+            self.assertLogs("core.task_results", level="ERROR"),
+        ):
+            for _ in range(2):
+                response = self.client.get(url)
+                self.assertEqual(
+                    response.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR
+                )
+                self.assertEqual(response.json()["status"], "Failed")
+                self.assertNotIn("private failure detail", response.content.decode())
+        task.forget.assert_not_called()
+
+    def test_unserializable_result_is_not_forgotten(self):
+        """A response-construction error must not consume a successful result."""
+        task = Mock(id="bad-json")
+        task.ready.return_value = True
+        task.successful.return_value = True
+        task.result = object()
+        register_reference_task(task.id, self.create_user.pk, "hosts")
+        with patch("core.task_results.AsyncResult", return_value=task):
+            with self.assertRaises(TypeError):
+                self.client.get(reverse("host:host-task-result", args=["bad-json"]))
+        task.forget.assert_not_called()
 
 
 class AdminHostApiTests(TestCase):
@@ -225,3 +270,55 @@ class AdminHostApiTests(TestCase):
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         self.assertIn("task_id", res.data)
         mock_task.delay.assert_called_once()
+
+    def test_bulk_import_does_not_suppress_another_context(self):
+        """A concurrent request still schedules its own Host notification."""
+        original_save = HostSerializer.save
+        concurrent_hosts = []
+
+        def interleaved_save(serializer, **kwargs):
+            if not concurrent_hosts:
+                concurrent_hosts.append(
+                    Context().run(create_host, hostname="concurrent.example")
+                )
+            return original_save(serializer, **kwargs)
+
+        with (
+            patch.object(
+                HostSerializer, "save", autospec=True, side_effect=interleaved_save
+            ),
+            patch(
+                "core.signals.update_extension_versions_task.apply_async"
+            ) as schedule,
+        ):
+            response = self.client.post(
+                reverse("host:host-bulk-hosts"),
+                [{"hostname": "first.example"}, {"hostname": "last.example"}],
+                format="json",
+            )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["created"], 2)
+        self.assertEqual(schedule.call_count, 2)
+        scheduled_ids = {
+            str(call.kwargs["args"][0]) for call in schedule.call_args_list
+        }
+        last_host = Host.objects.get(hostname="last.example")
+        self.assertEqual(
+            scheduled_ids, {str(last_host.pk), str(concurrent_hosts[0].pk)}
+        )
+
+    def test_nested_suppression_is_restored_after_exception(self):
+        """Nested imports and exceptions cannot permanently suppress notifications."""
+        with patch(
+            "core.signals.update_extension_versions_task.apply_async"
+        ) as schedule:
+            with self.assertRaisesRegex(ValueError, "import aborted"):
+                with suppress_host_version_notifications():
+                    with suppress_host_version_notifications():
+                        create_host(hostname="inner.example")
+                    create_host(hostname="outer.example")
+                    schedule.assert_not_called()
+                    raise ValueError("import aborted")
+            host = create_host(hostname="after.example")
+        schedule.assert_called_once()
+        self.assertEqual(str(schedule.call_args.kwargs["args"][0]), str(host.pk))

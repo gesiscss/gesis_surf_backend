@@ -1,8 +1,7 @@
 """Selector Views"""
 
-from celery.result import AsyncResult
 from core.models import SelectorConfig
-from django.http import JsonResponse
+from core.task_results import register_reference_task, task_result_response
 from rest_framework import viewsets
 from rest_framework.authentication import TokenAuthentication
 from rest_framework.decorators import action
@@ -33,25 +32,21 @@ class SelectorViewSet(viewsets.GenericViewSet):
         return self.queryset.filter()
 
     @action(detail=False, methods=["get"])
-    def async_selectors(self, _request):
+    def async_selectors(self, request):
         """
         Trigger an asynchronous task to fetch selectors and return the task ID.
         """
         task = get_selectors_async.delay()
+        register_reference_task(task.id, request.user.pk, "selectors")
         return Response({"task_id": task.id})
 
-    def get_async_task_result(self, _request, task_id=None):
+    def get_async_task_result(self, request, task_id=None):
         """
         Get the result of an asynchronous selector task by its task ID.
 
-        Single-use: the result is deleted from the backend (forget) right
-        after it is fetched, so a task ID cannot be re-read once served.
+        Successful results are forgotten only after JSON serialization.
+        Failed tasks return a terminal JSON error and retain their failure state.
         This is the extension's only selector fetch path, so it stays
         participant-open (audit P0 #5, A-lite decision).
         """
-        task_result = AsyncResult(task_id)
-        if task_result.ready():
-            payload = task_result.result
-            task_result.forget()
-            return JsonResponse(payload, safe=False, status=200)
-        return JsonResponse({"status": "Processing"}, status=202)
+        return task_result_response(task_id, request.user.pk, "selectors")
