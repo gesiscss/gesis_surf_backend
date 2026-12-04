@@ -43,4 +43,6 @@ class Migration(migrations.Migration):
                 name="unique_domain_in_tab",
             ),
         ),
+        # No reverse_code: Django rejects reversal before changing constraints.
+        migrations.RunPython(migrations.RunPython.noop),
     ]
