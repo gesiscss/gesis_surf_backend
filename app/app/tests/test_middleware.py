@@ -131,3 +131,24 @@ class TestLoggingMiddleware(TestCase):
         output = "\n".join(captured.output)
         self.assertNotIn(secret_token, output)
         self.assertIn("Token tops****", output)
+
+    def test_malformed_authorization_headers_are_fully_redacted(self) -> None:
+        """Malformed headers must not expose credentials in Auth Error warnings."""
+        secret = "topsecret1234567890abcdef"
+        for header in (
+            f"Token{secret}",
+            f"Token\t{secret}",
+            f"{secret} credential",
+            f"Token {secret} extra",
+            f"Token  {secret}",
+            "Token ",
+        ):
+            with self.subTest(header=header):
+                with self.assertLogs("app.middleware", level="WARNING") as captured:
+                    detail = self.middleware._get_user_detail(  # pylint: disable=protected-access
+                        auth_header=header
+                    )
+                output = "\n".join(captured.output)
+                self.assertEqual(detail, "Anonymous (Invalid Token)")
+                self.assertNotIn(secret, output)
+                self.assertIn("[REDACTED]", output)
