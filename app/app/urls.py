@@ -47,4 +47,5 @@ urlpatterns = [
     path("api/social/", include("wavelets.social.urls")),
     path("api/mobile/policy/", include("mobile.policy.urls")),
     path("api/mobile/events/", include("mobile.capture.urls")),
+    path("api/mobile/health/", include("mobile.health.urls")),
 ]
