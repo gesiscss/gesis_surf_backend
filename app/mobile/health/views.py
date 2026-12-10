@@ -109,7 +109,7 @@ class MobileHealthView(APIView):
         )
 
         try:
-            declared_length = int(request.META.get("CONTENT_LENGTH") or 0)
+            declared_length = int(request.headers.get("content-length") or 0)
         except ValueError:
             declared_length = 0
         if declared_length > MAX_BODY_BYTES:

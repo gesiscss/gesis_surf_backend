@@ -181,9 +181,7 @@ class MobileHealthApiTests(TestCase):
         """
         response = self.post({"install_id": "x" * 5000})
 
-        self.assertEqual(
-            response.status_code, status.HTTP_413_REQUEST_ENTITY_TOO_LARGE
-        )
+        self.assertEqual(response.status_code, status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
 
     def test_throttle(self) -> None:
         """
