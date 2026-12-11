@@ -2,16 +2,14 @@
 Views for the host app.
 """
 
-from celery.result import AsyncResult
 from core.models import Host
-from core.signals import capture_old_host_version, update_extension_versions
+from core.signals import suppress_host_version_notifications
+from core.task_results import register_reference_task, task_result_response
 from core.tasks import (
     HOST_VERSION_PROPAGATION_DELAY_SECONDS,
     update_extension_versions_task,
 )
 from django.db import transaction
-from django.db.models.signals import post_save, pre_save
-from django.http import JsonResponse
 from host import serializers
 from host.tasks import get_hosts_async
 from rest_framework import permissions, status, viewsets
@@ -65,7 +63,7 @@ class HostViewSet(viewsets.ModelViewSet):
         return self.queryset.all()
 
     @action(detail=False, methods=["get"])
-    def async_hosts(self, _request):
+    def async_hosts(self, request):
         """
         Trigger an asynchronous task to fetch hosts and return the task ID.
 
@@ -74,32 +72,26 @@ class HostViewSet(viewsets.ModelViewSet):
         task-result). The result is single-use (see get_async_task_result).
         """
         task = get_hosts_async.delay()
+        register_reference_task(task.id, request.user.pk, "hosts")
         return Response({"task_id": task.id})
 
-    def get_async_task_result(self, _request, task_id=None):
+    def get_async_task_result(self, request, task_id=None):
         """
         Get the result of an asynchronous host task by its task ID.
 
-        Single-use: the result is deleted from the backend (forget) right
-        after it is fetched, so a task ID cannot be re-read once served.
-        Unfetched/expired IDs behave like unknown IDs (202 Processing),
-        closing the task-result oracle without touching the extension
-        contract (audit P0 #5, decided A-lite).
+        Successful results are forgotten only after JSON serialization.
+        Failed tasks return a terminal JSON error and retain their failure state.
+        Unfetched/expired IDs behave like unknown IDs (202 Processing).
         """
-        task_result = AsyncResult(task_id)
-        if task_result.ready():
-            payload = task_result.result
-            task_result.forget()
-            return JsonResponse(payload, safe=False, status=200)
-        return JsonResponse({"status": "Processing"}, status=202)
+        return task_result_response(task_id, request.user.pk, "hosts")
 
     @action(detail=False, methods=["post"], url_path="bulk")
     def bulk_hosts(self, request):
         """
         Bulk-create hosts without firing per-row signals.
 
-        Accepts a JSON array of host objects. Signals are disconnected for the
-        duration of the insert; a single update_extension_versions_task is
+        Accepts a JSON array of host objects. Notifications are suppressed only
+        for this operation; a single update_extension_versions_task is
         scheduled (15 min delay) at the end so extensions still get notified.
 
         Expected payload: list of HostSerializer-compatible dicts.
@@ -112,35 +104,25 @@ class HostViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Disconnect signals so no per-row Celery tasks are queued
-        pre_save.disconnect(capture_old_host_version, sender=Host)
-        post_save.disconnect(update_extension_versions, sender=Host)
-
         created_count = 0
         errors = []
+        last_host = None
 
-        try:
-            with transaction.atomic():
-                for idx, item in enumerate(items):
-                    serializer = serializers.HostSerializer(data=item)
-                    if serializer.is_valid():
-                        serializer.save()
-                        created_count += 1
-                    else:
-                        errors.append({"index": idx, "errors": serializer.errors})
-        finally:
-            # Always reconnect signals
-            pre_save.connect(capture_old_host_version, sender=Host)
-            post_save.connect(update_extension_versions, sender=Host)
+        with transaction.atomic(), suppress_host_version_notifications():
+            for idx, item in enumerate(items):
+                serializer = serializers.HostSerializer(data=item)
+                if serializer.is_valid():
+                    last_host = serializer.save()
+                    created_count += 1
+                else:
+                    errors.append({"index": idx, "errors": serializer.errors})
 
         # Schedule ONE task to propagate the new version to all extensions
-        if created_count > 0:
-            last_host = Host.objects.order_by("-created_at").first()
-            if last_host:
-                update_extension_versions_task.apply_async(
-                    args=(str(last_host.pk), True, None),
-                    countdown=HOST_VERSION_PROPAGATION_DELAY_SECONDS,
-                )
+        if last_host is not None:
+            update_extension_versions_task.apply_async(
+                args=(str(last_host.pk), True, None),
+                countdown=HOST_VERSION_PROPAGATION_DELAY_SECONDS,
+            )
 
         return Response(
             {

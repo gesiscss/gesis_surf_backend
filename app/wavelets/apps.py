@@ -8,6 +8,7 @@ from core.indexes.chatgpt_index import ChatGPTIndex
 from core.indexes.claude_index import ClaudeIndex
 from core.indexes.deepseek_index import DeepSeekIndex
 from core.indexes.facebook_index import FacebookIndex
+from core.indexes.facebook_reels_index import FacebookReelsIndex
 from core.indexes.gemini_index import GeminiIndex
 from core.indexes.instagram_index import InstagramIndex
 from core.indexes.linkedin_index import LinkedInIndex
@@ -47,7 +48,7 @@ class WaveletsConfig(AppConfig):
             hosts=["http://elasticsearch:9200"],
         )
 
-        @receiver(post_migrate)
+        @receiver(post_migrate, weak=False)
         def create_elasticsearch_indices(
             sender: object, **kwargs: object  # pylint: disable=unused-argument
         ) -> None:
@@ -77,6 +78,7 @@ class WaveletsConfig(AppConfig):
                 LinkedInIndex,
                 YouTubeFeedIndex,
                 FacebookIndex,
+                FacebookReelsIndex,
                 RedditIndex,
                 ThreadsIndex,
                 TwitchFeedIndex,
@@ -96,15 +98,8 @@ class WaveletsConfig(AppConfig):
                     next_months_date
                 )
 
-                # pylint: disable=protected-access
-                next_index_template = index_class._index.clone(name=next_index_name)
-
-                if not next_index_template.exists():
-                    next_index_template.create()
-                    print(f"Created next month's index: {next_index_name}")
-                else:
-                    print(f"Next month's index already exists: {next_index_name}")
-                    next_index_template.put_mapping()
+                index_class.ensure_monthly_index(next_index_name, update_mapping=True)
+                print(f"Initialized next month's index: {next_index_name}")
 
             print("Elasticsearch indices setup complete.")
 
