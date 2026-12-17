@@ -4,6 +4,7 @@ Base index for all indexes
 
 from datetime import datetime, timezone
 
+from elasticsearch import BadRequestError
 from elasticsearch_dsl import Date, Document, Keyword
 
 
@@ -57,16 +58,31 @@ class BaseIndex(Document):
         """
 
         current_index_name = cls.get_current_index()
-        index_template = cls._index.clone(name=current_index_name)
-
-        if not index_template.exists():
-            index_template.create()
-            print(f"Created monthly index: {current_index_name}")
-        else:
-            print(f"Monthly index already exists: {current_index_name}")
-            index_template.put_mapping()
-
+        cls.ensure_monthly_index(current_index_name, update_mapping=True)
         return current_index_name
+
+    @classmethod
+    def ensure_monthly_index(cls, index_name, using=None, update_mapping=False):
+        """Create a mapped index before the first write, including concurrent writes."""
+        index = cls._index.clone(name=index_name)  # pylint: disable=protected-access
+        if index.exists(using=using):
+            if update_mapping:
+                index.put_mapping(using=using)
+            return
+
+        try:
+            index.create(using=using)
+        except BadRequestError as error:
+            details = (
+                error.body.get("error", {}) if isinstance(error.body, dict) else {}
+            )
+            if (
+                not isinstance(details, dict)
+                or details.get("type") != "resource_already_exists_exception"
+            ):
+                raise
+            if update_mapping:
+                index.put_mapping(using=using)
 
     # pylint: disable=too-many-arguments
     def save(
@@ -89,34 +105,13 @@ class BaseIndex(Document):
 
         if index is None:
             index = self.get_current_index()
+            self.ensure_monthly_index(index, using=using)
 
-        try:
-            return super().save(
-                using=using,
-                index=index,
-                validate=validate,
-                skip_empty=skip_empty,
-                return_doc_meta=return_doc_meta,
-                **kwargs,
-            )
-        except Exception as error:
-            error_str = str(error).lower()
-            if any(
-                term in error_str
-                for term in [
-                    "index not found",
-                    "indexmissingexception",
-                    "no such index",
-                    "404",
-                ]
-            ):
-                self.create_current_month_index()
-                return super().save(
-                    using=using,
-                    index=index,
-                    validate=validate,
-                    skip_empty=skip_empty,
-                    return_doc_meta=return_doc_meta,
-                    **kwargs,
-                )
-            raise
+        return super().save(
+            using=using,
+            index=index,
+            validate=validate,
+            skip_empty=skip_empty,
+            return_doc_meta=return_doc_meta,
+            **kwargs,
+        )

@@ -8,7 +8,6 @@ services:
       - "xpack.security.enabled=false"
     ports:
       - "9200:9200"
-      - "9300:9300"
     volumes:
       - elasticsearch_data:/usr/share/elasticsearch/data
 
@@ -116,9 +115,6 @@ services:
       - POSTGRES_PASSWORD=changeme
     volumes:
       - postgres_data:/var/lib/postgresql/data/
-    ports:
-      - "5432:5432"
-
   pgadmin:
     container_name: pgadmin_GESIS
     image: dpage/pgadmin4

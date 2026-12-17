@@ -63,7 +63,7 @@ class LoggingMiddleware(MiddlewareMixin):
     def _mask_auth_header(self, auth_header: str) -> str:
         """
         Mask an Authorization header for logging: keep the scheme and
-        the first few token characters, drop the rest.
+        the first few token characters, drop the rest. Redact malformed headers.
 
         Args:
             auth_header: The raw Authorization header value
@@ -71,7 +71,14 @@ class LoggingMiddleware(MiddlewareMixin):
         Returns:
             str: The masked header, safe for logs
         """
-        scheme, _, token = auth_header.partition(" ")
+        scheme, separator, token = auth_header.partition(" ")
+        if (
+            not separator
+            or scheme.lower() not in {"token", "bearer", "basic"}
+            or not token
+            or any(character.isspace() for character in token)
+        ):
+            return "[REDACTED]"
         prefix = token[:AUTH_TOKEN_PREFIX_LENGTH]
         return f"{scheme} {prefix}****"
 

@@ -3,6 +3,8 @@ Singals for the core app
 """
 
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from celery.exceptions import OperationalError
 from django.db.models.signals import post_save, pre_save
@@ -20,6 +22,19 @@ logger = logging.getLogger(__name__)
 
 _host_old_versions: dict[int, str | None] = {}
 _selector_old_versions: dict[int, str | None] = {}
+_host_notifications_suppressed = ContextVar(
+    "host_notifications_suppressed", default=False
+)
+
+
+@contextmanager
+def suppress_host_version_notifications():
+    """Suppress only the current import's notifications, including nested calls."""
+    token = _host_notifications_suppressed.set(True)
+    try:
+        yield
+    finally:
+        _host_notifications_suppressed.reset(token)
 
 
 @receiver(pre_save, sender=Host)
@@ -33,6 +48,8 @@ def capture_old_host_version(
         sender (_type_): The model class
         instance (_type_): The instance being saved
     """
+    if _host_notifications_suppressed.get():
+        return
     # pylint: disable=no-member
     if instance.pk:
         try:
@@ -64,7 +81,8 @@ def update_extension_versions(sender, instance, created, update_fields, **kwargs
         created (_type_): Whether the instance was created or updated
         update_fields (_type_): The fields that were updated
     """
-
+    if _host_notifications_suppressed.get():
+        return
     old_version = _host_old_versions.pop(instance.pk, None) if instance.pk else None
 
     if not created and update_fields and "hosts_version" not in update_fields:

@@ -1,0 +1,24 @@
+name: Deployment tests
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+jobs:
+  deployment-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v3
+      - uses: actions/setup-python@v4
+        with:
+          python-version: "3.12"
+      - name: Test deployment lifecycle
+        run: |
+          bash -n scripts/deploy-staging.sh
+          python -m unittest -v scripts.tests.test_deploy_staging

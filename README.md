@@ -100,6 +100,12 @@ GESIS Surf Backend is the server-side component of GESIS Surf, designed to colle
    docker-compose run --rm app sh -c "python manage.py createsuperuser"
    ```
 
+For `docker-compose.deploy.yaml`, the database volume defaults to
+`<compose-project>_postgres-data`. To use an existing volume instead, set
+`POSTGRES_DATA_VOLUME` to its exact name and `POSTGRES_DATA_VOLUME_EXTERNAL=true`
+in `.env`. Compose will then require that volume to exist. Verify the volume name
+before deployment; changing it does not migrate database data.
+
 ### Local Development
 
 1. **Clone the repository**
