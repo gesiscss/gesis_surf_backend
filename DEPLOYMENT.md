@@ -615,14 +615,29 @@ backups/    -> s3://gesis-surf-greek-dumps/backups/
 
 It uses `aws s3 sync`, so already uploaded files are not uploaded again unless changed.
 
-Delete local dump and backup files older than 7 days:
+Keep only the two newest local dumps in each directory after a fresh S3 sync. The
+maintenance script checks that no export or sync is active, compares S3 byte counts
+before removing older local files, and leaves files in place when verification fails.
+Run a preview first (it may upload to S3, but does not delete local files):
 
-```cron
-0 3 * * * find /home/ubuntu/gesis_surf_backend/data-dumps -type f -name "*.dump" -mtime +7 -delete
-5 3 * * * find /home/ubuntu/gesis_surf_backend/backups -type f -name "*.dump" -mtime +7 -delete
+```bash
+PRUNE_DRY_RUN=1 bash scripts/maintain-local-dumps.sh
 ```
 
-This cleanup only deletes local EC2/EBS files. Configure an S3 Lifecycle rule on the bucket if S3 objects should also expire automatically.
+After reviewing the `Would remove` list, replace the old seven-day `find ... -delete`
+cron entries with this daily maintenance job. The EC2 crontab uses UTC:
+
+```cron
+# Re-sync completed dumps to S3, then keep two verified local copies per directory.
+0 18 * * * cd /home/ubuntu/gesis_surf_backend && /usr/bin/bash scripts/maintain-local-dumps.sh >> /home/ubuntu/gesis_surf_backend/backup-maintenance.log 2>&1
+```
+
+Keep the existing export and sync jobs. The maintenance job should run well after
+the scheduled exports; if an export or sync is still active, it exits without
+deleting anything. Check its log and disk space after the first scheduled run.
+This cleanup does not delete S3 objects. Matching byte counts do not replace a
+restore test; the existing exporters still write directly to `.dump` files.
+Configure an S3 Lifecycle rule separately if S3 objects should expire.
 
 ### Existing Production Pattern
 

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$1" == s3 && "$2" == sync ]]; then
+    [[ "${TEST_SYNC_FAIL:-0}" != 1 ]] || exit 1
+    source_dir="$3"
+    destination="${4#s3://}"
+    mkdir -p "$FAKE_S3/$destination"
+    for file in "$source_dir"/*.dump; do
+        [[ -f "$file" ]] || continue
+        cp -- "$file" "$FAKE_S3/$destination/"
+    done
+elif [[ "$1" == s3api && "$2" == head-object ]]; then
+    shift 2
+    while (( $# )); do
+        case "$1" in
+            --bucket) bucket="$2"; shift 2 ;;
+            --key) key="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    [[ "${TEST_MISSING_KEY:-}" != "$key" ]] || exit 1
+    if [[ "${TEST_MISMATCH_KEY:-}" == "$key" ]]; then
+        echo 1
+    else
+        stat -c %s -- "$FAKE_S3/$bucket/$key"
+    fi
+else
+    echo "Unexpected AWS call: $*" >&2
+    exit 1
+fi

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+if [[ "${TEST_BUSY:-0}" == 1 ]]; then
+    echo '1234 pg_dump'
+    exit 0
+fi
+exit 1
